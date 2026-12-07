@@ -1,0 +1,111 @@
+name: Vaadin Directory Publish
+description: Build a Vaadin add-on from a version tag, package it for Vaadin Directory and publish it.
+author: Sami Ekblad
+branding:
+  icon: upload-cloud
+  color: blue
+
+inputs:
+  api-key:
+    description: Vaadin Directory API key of the add-on. Pass it from a secret.
+    required: true
+  github-release:
+    description: Also create a GitHub Release with the release notes and a link to Directory.
+    default: 'true'
+  github-token:
+    description: Token used to create the GitHub Release. Needs contents write permission.
+    default: ${{ github.token }}
+
+outputs:
+  version:
+    description: Released version, the tag without the "v" prefix.
+    value: ${{ steps.version.outputs.version }}
+  prerelease:
+    description: true when the version has a suffix, such as 1.2.0-rc1.
+    value: ${{ steps.version.outputs.prerelease }}
+  directory-url:
+    description: Add-on page in Vaadin Directory.
+    value: ${{ steps.pom.outputs.directory-url }}
+  zip:
+    description: Path of the uploaded Directory ZIP.
+    value: ${{ steps.package.outputs.zip }}
+
+runs:
+  using: composite
+  steps:
+    - name: Read pom.xml
+      id: pom
+      shell: bash
+      run: python3 -I "$GITHUB_ACTION_PATH/scripts/read_pom.py" pom.xml | tee -a "$GITHUB_OUTPUT"
+
+    - name: Resolve version from tag
+      id: version
+      shell: bash
+      env:
+        REF_TYPE: ${{ github.ref_type }}
+        TAG: ${{ github.ref_name }}
+      run: '"$GITHUB_ACTION_PATH/scripts/version.sh"'
+
+    - name: Set up Java
+      uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: ${{ steps.pom.outputs.java-version }}
+        cache: maven
+
+    - name: Build
+      shell: bash
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        mvn=mvn
+        [[ -x ./mvnw ]] && mvn=./mvnw
+        "$mvn" -B -q versions:set -DnewVersion="$VERSION" -DgenerateBackupPoms=false
+        "$mvn" -B clean package
+
+    - name: Package for Directory
+      id: package
+      shell: bash
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+        ARTIFACT_ID: ${{ steps.pom.outputs.artifact-id }}
+        TITLE: ${{ steps.pom.outputs.title }}
+        VENDOR: ${{ steps.pom.outputs.vendor }}
+      run: '"$GITHUB_ACTION_PATH/scripts/package.sh" | tee -a "$GITHUB_OUTPUT"'
+
+    - name: Release notes
+      id: notes
+      shell: bash
+      env:
+        TAG: ${{ github.ref_name }}
+      run: '"$GITHUB_ACTION_PATH/scripts/release-notes.sh" "$RUNNER_TEMP/release-notes.md"'
+
+    - name: Upload to Vaadin Directory
+      shell: bash
+      env:
+        API_KEY: ${{ inputs.api-key }}
+        COMPONENT: ${{ steps.pom.outputs.artifact-id }}
+        ZIP: ${{ steps.package.outputs.zip }}
+        VERSION: ${{ steps.version.outputs.version }}
+        PRERELEASE: ${{ steps.version.outputs.prerelease }}
+      run: '"$GITHUB_ACTION_PATH/scripts/upload.sh" "$RUNNER_TEMP/release-notes.md"'
+
+    - name: Create GitHub Release
+      if: inputs.github-release == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        TAG: ${{ github.ref_name }}
+        VERSION: ${{ steps.version.outputs.version }}
+        PRERELEASE: ${{ steps.version.outputs.prerelease }}
+        DIRECTORY_URL: ${{ steps.pom.outputs.directory-url }}
+      run: |
+        {
+          cat "$RUNNER_TEMP/release-notes.md"
+          echo
+          echo "---"
+          echo "Download and usage instructions: $DIRECTORY_URL"
+        } > "$RUNNER_TEMP/release.md"
+        flags=()
+        [[ "$PRERELEASE" == true ]] && flags+=(--prerelease)
+        gh release create "$TAG" --title "$VERSION" --notes-file "$RUNNER_TEMP/release.md" --verify-tag "${flags[@]}"
